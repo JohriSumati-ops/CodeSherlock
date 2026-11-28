@@ -17,6 +17,8 @@ from services.repository import (
     STORAGE
 )
 
+from services.docker_runner import run_pytest
+
 
 # ==================================================
 # APPLICATION CONFIGURATION
@@ -47,6 +49,7 @@ app.state.repositories = {}
 app.state.analyses = {}
 app.state.bug_reports = {}
 app.state.test_reports = {}
+app.state.test_execution_reports = {}
 
 
 # ==================================================
@@ -55,6 +58,13 @@ app.state.test_reports = {}
 
 def find_repository(repository_id: str):
 
+    storage_root = STORAGE.resolve()
+    repository_path = (STORAGE / repository_id).resolve()
+
+    # Prevent paths outside the repository storage directory.
+    if not repository_path.is_relative_to(storage_root):
+        return None
+
     # Check in-memory registry first.
     repository = app.state.repositories.get(repository_id)
 
@@ -62,8 +72,6 @@ def find_repository(repository_id: str):
         return repository
 
     # Recover repository metadata from storage.
-    repository_path = STORAGE / repository_id
-
     if not repository_path.is_dir():
         return None
 
@@ -447,3 +455,75 @@ def get_test_report(repository_id: str):
         )
 
     return test_report
+
+
+# ==================================================
+# TEST RUNNER - DOCKER EXECUTION
+# ==================================================
+
+@app.post("/tests/run/{repository_id}")
+def execute_repository_tests(repository_id: str):
+
+    repository = find_repository(repository_id)
+
+    if not repository:
+
+        raise HTTPException(
+            status_code=404,
+            detail="Repository not found. Upload it first."
+        )
+
+    # Test discovery must run first.
+    if repository_id not in app.state.test_reports:
+
+        raise HTTPException(
+            status_code=400,
+            detail="Discover tests before running them."
+        )
+
+    try:
+
+        print("\n========== DOCKER TEST EXECUTION ==========")
+        print("Repository:", repository_id)
+
+        execution_report = run_pytest(repository)
+
+        execution_report["repository_id"] = repository_id
+
+        app.state.test_execution_reports[repository_id] = (
+            execution_report
+        )
+
+        print("Execution status:", execution_report["status"])
+        print("Exit code:", execution_report["exit_code"])
+        print("===========================================\n")
+
+        return execution_report
+
+    except Exception as error:
+
+        print("DOCKER TEST EXECUTION ERROR:", repr(error))
+
+        raise HTTPException(
+            status_code=500,
+            detail="Docker test execution failed."
+        )
+
+
+# ==================================================
+# GET TEST EXECUTION RESULTS
+# ==================================================
+
+@app.get("/tests/results/{repository_id}")
+def get_test_execution_results(repository_id: str):
+
+    report = app.state.test_execution_reports.get(repository_id)
+
+    if not report:
+
+        raise HTTPException(
+            status_code=404,
+            detail="Test execution results not found. Run tests first."
+        )
+
+    return report
