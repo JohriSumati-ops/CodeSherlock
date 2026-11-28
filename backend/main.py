@@ -2,7 +2,6 @@
 import os
 import tempfile
 import zipfile
-import uuid
 
 from pathlib import Path
 
@@ -10,12 +9,18 @@ from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
 from agents.repository_analyst import analyze_repository
-from services.repository import extract_repository, STORAGE
+from agents.bug_investigator import investigate_repository
+from agents.test_engineer import discover_tests
+
+from services.repository import (
+    extract_repository,
+    STORAGE
+)
 
 
-# --------------------------------------------------
+# ==================================================
 # APPLICATION CONFIGURATION
-# --------------------------------------------------
+# ==================================================
 
 app = FastAPI(
     title="CodeSherlock API",
@@ -32,30 +37,31 @@ app.add_middleware(
 )
 
 
-# --------------------------------------------------
-# CONFIGURATION AND TEMPORARY STORAGE
-# --------------------------------------------------
+# ==================================================
+# APPLICATION STORAGE
+# ==================================================
 
 MAX_ARCHIVE_SIZE = 20 * 1024 * 1024  # 20 MB
 
-# Temporary in-memory storage.
 app.state.repositories = {}
 app.state.analyses = {}
+app.state.bug_reports = {}
+app.state.test_reports = {}
 
 
-# --------------------------------------------------
-# HELPER: GET REPOSITORY
-# --------------------------------------------------
+# ==================================================
+# HELPER: FIND REPOSITORY
+# ==================================================
 
 def find_repository(repository_id: str):
 
-    # First check the in-memory registry.
+    # Check in-memory registry first.
     repository = app.state.repositories.get(repository_id)
 
     if repository:
         return repository
 
-    # Recover metadata from the extracted directory.
+    # Recover repository metadata from storage.
     repository_path = STORAGE / repository_id
 
     if not repository_path.is_dir():
@@ -83,9 +89,9 @@ def find_repository(repository_id: str):
     return repository
 
 
-# --------------------------------------------------
-# HOME AND HEALTH CHECK
-# --------------------------------------------------
+# ==================================================
+# HOME
+# ==================================================
 
 @app.get("/")
 def home():
@@ -96,6 +102,10 @@ def home():
     }
 
 
+# ==================================================
+# HEALTH CHECK
+# ==================================================
+
 @app.get("/health")
 def health():
 
@@ -105,9 +115,9 @@ def health():
     }
 
 
-# --------------------------------------------------
-# ZIP UPLOAD
-# --------------------------------------------------
+# ==================================================
+# REPOSITORY UPLOAD
+# ==================================================
 
 @app.post("/upload")
 async def upload_repository(file: UploadFile = File(...)):
@@ -124,6 +134,7 @@ async def upload_repository(file: UploadFile = File(...)):
 
     try:
 
+        # Create temporary ZIP file.
         fd, temp_path = tempfile.mkstemp(
             suffix=".zip",
             dir=STORAGE
@@ -133,7 +144,7 @@ async def upload_repository(file: UploadFile = File(...)):
 
         total_size = 0
 
-        # Read ZIP in chunks.
+        # Read uploaded file in chunks.
         with open(temp_path, "wb") as output:
 
             while True:
@@ -148,7 +159,7 @@ async def upload_repository(file: UploadFile = File(...)):
                 if total_size > MAX_ARCHIVE_SIZE:
                     raise HTTPException(
                         status_code=413,
-                        detail="ZIP exceeds the 20 MB upload limit."
+                        detail="ZIP file exceeds the 20 MB upload limit."
                     )
 
                 output.write(chunk)
@@ -158,13 +169,12 @@ async def upload_repository(file: UploadFile = File(...)):
 
         repository_id = result["repository_id"]
 
-        # Store metadata.
+        # Store repository metadata.
         app.state.repositories[repository_id] = result
 
-        # Debugging information.
         print("\n========== UPLOAD DEBUG ==========")
         print("Repository ID:", repository_id)
-        print("Repositories:", list(app.state.repositories.keys()))
+        print("Available repositories:", list(app.state.repositories.keys()))
         print("Application object:", id(app))
         print("==================================\n")
 
@@ -208,14 +218,14 @@ async def upload_repository(file: UploadFile = File(...)):
         await file.close()
 
 
-# --------------------------------------------------
+# ==================================================
 # GET REPOSITORY DETAILS
-# --------------------------------------------------
+# ==================================================
 
 @app.get("/repositories/{repository_id}")
 def get_repository(repository_id: str):
 
-    print("\n========== GET REPOSITORY DEBUG ==========")
+    print("\n========== REPOSITORY DEBUG ==========")
     print("Requested ID:", repository_id)
     print("Available IDs:", list(app.state.repositories.keys()))
     print("Application object:", id(app))
@@ -242,9 +252,9 @@ def get_repository(repository_id: str):
     }
 
 
-# --------------------------------------------------
+# ==================================================
 # REPOSITORY ANALYST
-# --------------------------------------------------
+# ==================================================
 
 @app.post("/analyze/{repository_id}")
 def run_repository_analysis(repository_id: str):
@@ -255,7 +265,7 @@ def run_repository_analysis(repository_id: str):
 
         raise HTTPException(
             status_code=404,
-            detail="Repository not found. Upload the repository first."
+            detail="Repository not found. Upload it first."
         )
 
     try:
@@ -264,13 +274,14 @@ def run_repository_analysis(repository_id: str):
 
         app.state.analyses[repository_id] = analysis
 
-        print("\n========== ANALYSIS COMPLETE ==========")
+        print("\n========== REPOSITORY ANALYSIS ==========")
         print("Repository:", repository_id)
         print("Files:", analysis["total_files"])
         print("Functions:", analysis["total_functions"])
         print("Classes:", analysis["total_classes"])
         print("Imports:", analysis["total_imports"])
-        print("=======================================\n")
+        print("Syntax errors:", len(analysis["syntax_errors"]))
+        print("=========================================\n")
 
         return analysis
 
@@ -284,9 +295,9 @@ def run_repository_analysis(repository_id: str):
         )
 
 
-# --------------------------------------------------
-# GET ANALYSIS RESULTS
-# --------------------------------------------------
+# ==================================================
+# GET REPOSITORY ANALYSIS
+# ==================================================
 
 @app.get("/analysis/{repository_id}")
 def get_repository_analysis(repository_id: str):
@@ -297,7 +308,142 @@ def get_repository_analysis(repository_id: str):
 
         raise HTTPException(
             status_code=404,
-            detail="Analysis not found. Run the analysis first."
+            detail="Analysis not found. Run Repository Analyst first."
         )
 
     return analysis
+
+
+# ==================================================
+# BUG INVESTIGATOR
+# ==================================================
+
+@app.post("/investigate/{repository_id}")
+def run_bug_investigation(repository_id: str):
+
+    repository = find_repository(repository_id)
+
+    if not repository:
+
+        raise HTTPException(
+            status_code=404,
+            detail="Repository not found. Upload it first."
+        )
+
+    # Repository Analyst must run first.
+    if repository_id not in app.state.analyses:
+
+        raise HTTPException(
+            status_code=400,
+            detail="Run Repository Analyst before Bug Investigator."
+        )
+
+    try:
+
+        bug_report = investigate_repository(repository)
+
+        app.state.bug_reports[repository_id] = bug_report
+
+        print("\n========== BUG INVESTIGATION ==========")
+        print("Repository:", repository_id)
+        print("Total findings:", bug_report["total_findings"])
+        print("Severity counts:", bug_report["severity_counts"])
+        print("=======================================\n")
+
+        return bug_report
+
+    except Exception as error:
+
+        print("BUG INVESTIGATION ERROR:", repr(error))
+
+        raise HTTPException(
+            status_code=500,
+            detail="Bug investigation failed."
+        )
+
+
+# ==================================================
+# GET BUG INVESTIGATION RESULTS
+# ==================================================
+
+@app.get("/bugs/{repository_id}")
+def get_bug_report(repository_id: str):
+
+    bug_report = app.state.bug_reports.get(repository_id)
+
+    if not bug_report:
+
+        raise HTTPException(
+            status_code=404,
+            detail="Bug report not found. Run Bug Investigator first."
+        )
+
+    return bug_report
+
+
+# ==================================================
+# TEST ENGINEER - TEST DISCOVERY
+# ==================================================
+
+@app.post("/tests/discover/{repository_id}")
+def run_test_discovery(repository_id: str):
+
+    repository = find_repository(repository_id)
+
+    if not repository:
+
+        raise HTTPException(
+            status_code=404,
+            detail="Repository not found. Upload it first."
+        )
+
+    # Repository Analyst must run first.
+    if repository_id not in app.state.analyses:
+
+        raise HTTPException(
+            status_code=400,
+            detail="Run Repository Analyst before Test Engineer."
+        )
+
+    try:
+
+        test_report = discover_tests(repository)
+
+        app.state.test_reports[repository_id] = test_report
+
+        print("\n========== TEST DISCOVERY ==========")
+        print("Repository:", repository_id)
+        print("Test files:", test_report["total_test_files"])
+        print("Test cases:", test_report["total_test_cases"])
+        print("Syntax errors:", len(test_report["syntax_errors"]))
+        print("====================================\n")
+
+        return test_report
+
+    except Exception as error:
+
+        print("TEST DISCOVERY ERROR:", repr(error))
+
+        raise HTTPException(
+            status_code=500,
+            detail="Test discovery failed."
+        )
+
+
+# ==================================================
+# GET TEST DISCOVERY REPORT
+# ==================================================
+
+@app.get("/tests/{repository_id}")
+def get_test_report(repository_id: str):
+
+    test_report = app.state.test_reports.get(repository_id)
+
+    if not test_report:
+
+        raise HTTPException(
+            status_code=404,
+            detail="Test report not found. Run test discovery first."
+        )
+
+    return test_report
